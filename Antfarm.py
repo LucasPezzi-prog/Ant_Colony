@@ -4,141 +4,165 @@ import random
 import math
 
 # Simulation settings
-WIDTH = 800
-HEIGHT = 600
-GRID_SIZE = 40
+WIDTH, HEIGHT = 800, 600
 ANT_COUNT = 50
-ANT_RADIUS = 6
 ANT_SPEED = 1.2
+ANT_RADIUS = 6
 SPAWN_INTERVAL = 700
-WANDER_CHANCE = 0.02
+FOOD_SIGHT = 90
+AVOID_DISTANCE = 28
+TRAIL_SIZE = 20
+TRAIL_FADE = 0.9997
 
-# Underground colony entrances
-HOLES = [
-    (150, 150),
-    (650, 150),
-    (400, 450)
-]
+# Random positions for three holes and three food piles
+places = []
+while len(places) < 6:
+    point = (random.randint(70, WIDTH - 70), random.randint(70, HEIGHT - 70))
+    if all(math.dist(point, other) > 140 for other in places):
+        places.append(point)
 
-# Colors
-WHITE = (255, 255, 255)
-GRAY = (220, 220, 220)
-BROWN = (130, 70, 30)
-DARK_BROWN = (65, 35, 20)
-DIRT = (165, 110, 65)
+holes = places[:3]
+food = [{"x": x, "y": y, "amount": 200} for x, y in places[3:]]
+trails = {}  # Each square stores [strength, direction]
 
 
 class Ant:
     def __init__(self, x, y):
-        self.x = x
-        self.y = y
+        self.x, self.y = x, y
+        self.home_x, self.home_y = x, y
+        self.angle = random.uniform(0, 2 * math.pi)
+        self.carrying = False
 
-        angle = random.uniform(0, 2 * math.pi)
-        self.vx = math.cos(angle) * ANT_SPEED
-        self.vy = math.sin(angle) * ANT_SPEED
+    def avoid_ants(self, ants):
+        nearest = AVOID_DISTANCE
+        turn = 0
 
-    def move(self):
-        # Occasionally change direction
-        if random.random() < WANDER_CHANCE:
-            angle = math.atan2(self.vy, self.vx)
-            angle += random.uniform(-0.5, 0.5)
+        for other in ants:
+            if other is self:
+                continue
 
-            self.vx = math.cos(angle) * ANT_SPEED
-            self.vy = math.sin(angle) * ANT_SPEED
+            dx, dy = other.x - self.x, other.y - self.y
+            distance = math.hypot(dx, dy)
+            forward = dx * math.cos(self.angle) + dy * math.sin(self.angle)
 
-        self.x += self.vx
-        self.y += self.vy
+            if 0 < distance < nearest and forward > 0:
+                nearest = distance
+                side = math.cos(self.angle) * dy - math.sin(self.angle) * dx
+                turn = -0.85 if side >= 0 else 0.85
 
-        # Bounce off walls
-        if self.x <= ANT_RADIUS or self.x >= WIDTH - ANT_RADIUS:
-            self.vx *= -1
+        self.angle += turn
+
+    def move(self, ants):
+        if self.carrying:
+            self.angle = math.atan2(self.home_y - self.y, self.home_x - self.x)
+        else:
+            # Look for food nearby
+            nearest_food = None
+            nearest_distance = FOOD_SIGHT
+
+            for item in food:
+                distance = math.hypot(item["x"] - self.x, item["y"] - self.y)
+                if item["amount"] > 0 and distance < nearest_distance:
+                    nearest_food = item
+                    nearest_distance = distance
+
+            if nearest_food:
+                self.angle = math.atan2(
+                    nearest_food["y"] - self.y,
+                    nearest_food["x"] - self.x
+                )
+            else:
+                # Look for a pheromone trail ahead, left, or right
+                best_strength = 0
+                best_direction = self.angle
+
+                for turn in (-0.7, 0, 0.7):
+                    direction = self.angle + turn
+                    x = self.x + math.cos(direction) * 30
+                    y = self.y + math.sin(direction) * 30
+                    square = (int(x // TRAIL_SIZE), int(y // TRAIL_SIZE))
+                    strength, trail_direction = trails.get(square, (0, 0))
+
+                    if strength > best_strength:
+                        best_strength = strength
+                        best_direction = trail_direction
+
+                if best_strength > 0.1:
+                    self.angle = best_direction
+                elif random.random() < 0.04:
+                    self.angle += random.uniform(-0.6, 0.6)
+
+        self.avoid_ants(ants)
+        self.x += math.cos(self.angle) * ANT_SPEED
+        self.y += math.sin(self.angle) * ANT_SPEED
+
+        # Stay inside the window
+        if self.x < ANT_RADIUS or self.x > WIDTH - ANT_RADIUS:
+            self.angle = math.pi - self.angle
             self.x = max(ANT_RADIUS, min(self.x, WIDTH - ANT_RADIUS))
-
-        if self.y <= ANT_RADIUS or self.y >= HEIGHT - ANT_RADIUS:
-            self.vy *= -1
+        if self.y < ANT_RADIUS or self.y > HEIGHT - ANT_RADIUS:
+            self.angle = -self.angle
             self.y = max(ANT_RADIUS, min(self.y, HEIGHT - ANT_RADIUS))
+
+        if self.carrying:
+            # Leave an invisible trail that points toward food
+            square = (int(self.x // TRAIL_SIZE), int(self.y // TRAIL_SIZE))
+            direction = math.atan2(self.y - self.home_y, self.x - self.home_x)
+            if square not in trails:
+                trails[square] = [0, direction]
+            trails[square][0] = min(4, trails[square][0] + 0.1)
+            trails[square][1] = direction
+
+            if math.hypot(self.x - self.home_x, self.y - self.home_y) < 20:
+                self.carrying = False
+                self.angle += math.pi
+                return 1
+        else:
+            # Pick up one unit of food
+            for item in food:
+                distance = math.hypot(item["x"] - self.x, item["y"] - self.y)
+                if item["amount"] > 0 and distance < 24:
+                    item["amount"] -= 1
+                    self.carrying = True
+                    self.angle += math.pi
+                    break
+
+        return 0
 
     def draw(self, screen):
         body = (int(self.x), int(self.y))
-
-        angle = math.atan2(self.vy, self.vx)
         head = (
-            int(self.x + math.cos(angle) * 8),
-            int(self.y + math.sin(angle) * 8)
+            int(self.x + math.cos(self.angle) * 8),
+            int(self.y + math.sin(self.angle) * 8)
         )
-
-        pygame.draw.circle(screen, BROWN, body, ANT_RADIUS)
-        pygame.draw.circle(screen, DARK_BROWN, head, 3)
-
-
-def check_collision(ant1, ant2):
-    dx = ant2.x - ant1.x
-    dy = ant2.y - ant1.y
-    distance = math.sqrt(dx**2 + dy**2)
-
-    if 0 < distance < ANT_RADIUS * 2:
-        nx = dx / distance
-        ny = dy / distance
-
-        # Separate overlapping ants
-        overlap = ANT_RADIUS * 2 - distance
-        ant1.x -= nx * overlap / 2
-        ant1.y -= ny * overlap / 2
-        ant2.x += nx * overlap / 2
-        ant2.y += ny * overlap / 2
-
-        # Bounce when moving toward each other
-        relative_speed = (
-            (ant1.vx - ant2.vx) * nx
-            + (ant1.vy - ant2.vy) * ny
-        )
-
-        if relative_speed > 0:
-            ant1.vx -= relative_speed * nx
-            ant1.vy -= relative_speed * ny
-            ant2.vx += relative_speed * nx
-            ant2.vy += relative_speed * ny
+        pygame.draw.circle(screen, (130, 70, 30), body, ANT_RADIUS)
+        pygame.draw.circle(screen, (65, 35, 20), head, 3)
+        if self.carrying:
+            pygame.draw.circle(screen, (50, 180, 65), head, 4)
 
 
-def draw_holes(screen):
-    for x, y in HOLES:
-        pygame.draw.circle(screen, DIRT, (x, y), 24)
-        pygame.draw.circle(screen, DARK_BROWN, (x, y), 17)
+def separate_ants(a, b):
+    dx, dy = b.x - a.x, b.y - a.y
+    distance = math.hypot(dx, dy)
+    if distance == 0:
+        dx, dy, distance = 1, 0, 1
+
+    if distance < 2 * ANT_RADIUS:
+        overlap = (2 * ANT_RADIUS - distance) / (2 * distance)
+        a.x -= dx * overlap
+        a.y -= dy * overlap
+        b.x += dx * overlap
+        b.y += dy * overlap
 
 
-def spawn_ant(ants):
-    # Find entrances that do not have an ant blocking them
-    available_holes = []
-
-    for x, y in HOLES:
-        blocked = False
-
-        for ant in ants:
-            distance = math.hypot(ant.x - x, ant.y - y)
-
-            if distance < ANT_RADIUS * 2 + 2:
-                blocked = True
-                break
-
-        if not blocked:
-            available_holes.append((x, y))
-
-    if available_holes:
-        x, y = random.choice(available_holes)
-        ants.append(Ant(x, y))
-
-
-# Set up Pygame
 pygame.init()
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Ant Colony Simulation")
 clock = pygame.time.Clock()
-
-# Begin with no ants
+font = pygame.font.Font(None, 25)
 ants = []
-
-last_spawn_time = pygame.time.get_ticks()
-
+delivered = 0
+last_spawn = pygame.time.get_ticks()
 running = True
 
 while running:
@@ -146,43 +170,50 @@ while running:
         if event.type == pygame.QUIT:
             running = False
 
-    # Spawn ants at regular intervals
-    current_time = pygame.time.get_ticks()
-
-    if current_time - last_spawn_time >= SPAWN_INTERVAL:
+    now = pygame.time.get_ticks()
+    if now - last_spawn >= SPAWN_INTERVAL:
         if len(ants) < ANT_COUNT:
-            spawn_ant(ants)
+            x, y = random.choice(holes)
+            if all(math.hypot(a.x - x, a.y - y) > 18 for a in ants):
+                ants.append(Ant(x, y))
+        last_spawn = now
 
-        last_spawn_time = current_time
-
-    # Move ants
     for ant in ants:
-        ant.move()
+        delivered += ant.move(ants)
 
-    # Check collisions
     for i in range(len(ants)):
         for j in range(i + 1, len(ants)):
-            check_collision(ants[i], ants[j])
+            separate_ants(ants[i], ants[j])
 
-    # Draw background
-    screen.fill(WHITE)
+    # Pheromones fade but are never drawn
+    for square in list(trails):
+        trails[square][0] *= TRAIL_FADE
+        if trails[square][0] < 0.03:
+            del trails[square]
 
-    # Draw grid
-    for x in range(0, WIDTH, GRID_SIZE):
-        pygame.draw.line(screen, GRAY, (x, 0), (x, HEIGHT))
+    screen.fill((255, 255, 255))
 
-    for y in range(0, HEIGHT, GRID_SIZE):
-        pygame.draw.line(screen, GRAY, (0, y), (WIDTH, y))
+    for x in range(0, WIDTH, 40):
+        pygame.draw.line(screen, (225, 225, 225), (x, 0), (x, HEIGHT))
+    for y in range(0, HEIGHT, 40):
+        pygame.draw.line(screen, (225, 225, 225), (0, y), (WIDTH, y))
 
-    # Draw underground entrances
-    draw_holes(screen)
+    for x, y in holes:
+        pygame.draw.circle(screen, (165, 110, 65), (x, y), 24)
+        pygame.draw.circle(screen, (65, 35, 20), (x, y), 17)
 
-    # Draw ants
+    for item in food:
+        if item["amount"] > 0:
+            pygame.draw.circle(screen, (50, 180, 65), (item["x"], item["y"]), 19)
+
     for ant in ants:
         ant.draw(screen)
+
+    remaining = sum(item["amount"] for item in food)
+    label = f"Ants: {len(ants)}   Delivered: {delivered}   Food left: {remaining}"
+    screen.blit(font.render(label, True, (40, 40, 40)), (10, 10))
 
     pygame.display.flip()
     clock.tick(60)
 
 pygame.quit()
-# Run the Code: py -V:3.14 Antfarm.py
