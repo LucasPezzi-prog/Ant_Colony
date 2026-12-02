@@ -7,139 +7,147 @@ from pathlib import Path
 
 import pygame
 
-# Settings
+# main settings for the simulation
 WIDTH, HEIGHT = 1200, 800
-PANEL = 240
+PANEL_WIDTH = 240
+GRID_SIZE = 50
 ANT_RADIUS = 4
 HOLE_RADIUS = 15
 FOOD_RADIUS = 13
 FOOD_PER_PILE = 200
-SPAWN_TIME = 0.7
+SPAWN_INTERVAL = 0.7
 FOOD_SIGHT = 100
+AVOID_DISTANCE = 22
 TRAIL_SIZE = 20
 TRAIL_FADE = 0.9985
 
 ant_limit = 50
 ant_speed = 1.2
-use_trails = True
+use_pheromones = True
 
-DATA_FILE = Path(__file__).parent / "data" / "ant_data.csv"
-session = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-seed = random.randrange(1_000_000)
-run = 0
-
-
-def food_left():
-    return sum(item["amount"] for item in food)
+CSV_FILE = Path(__file__).parent / "data" / "ant_data.csv"
+CSV_FILE.parent.mkdir(parents=True, exist_ok=True)
+session_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+run_number = 0
+map_seed = random.randrange(1_000_000)
 
 
-def save_data():
-    new_file = not DATA_FILE.exists() or DATA_FILE.stat().st_size == 0
-    with DATA_FILE.open("a", newline="") as file:
+# saves the data from each run to the csv
+def save_sample():
+    new_file = not CSV_FILE.exists() or CSV_FILE.stat().st_size == 0
+    with CSV_FILE.open("a", newline="") as file:
         writer = csv.writer(file)
         if new_file:
             writer.writerow(["run", "map_seed", "seconds", "ants", "ant_limit",
                              "speed", "pheromones", "delivered", "food_remaining"])
-        writer.writerow([f"{session}_{run}", seed, round(seconds, 1),
-                         sum(not a.home for a in ants), ant_limit, ant_speed,
-                         use_trails, delivered, food_left()])
+        writer.writerow([f"{session_id}_{run_number}", map_seed,
+                         round(elapsed, 1), len(ants), ant_limit,
+                         ant_speed, use_pheromones, delivered,
+                         sum(item["amount"] for item in food)])
 
 
-def reset(new_map=False):
-    global seed, run, holes, food, trails, ants
-    global delivered, seconds, last_spawn, last_save, paused, finished
+# starts a new run and sets up the map again
+def reset(new_map=False, pheromones=None):
+    global ants, holes, food, trails, delivered, elapsed, last_spawn, last_sample
+    global run_number, map_seed, paused, finished, use_pheromones
 
-    if run:
-        save_data()
+    if run_number:
+        save_sample()
+    if pheromones is not None:
+        use_pheromones = pheromones
     if new_map:
-        seed = random.randrange(1_000_000)
-    random.seed(seed)
+        map_seed = random.randrange(1_000_000)
+    random.seed(map_seed)
 
-    # Six locations, each at least 230 pixels apart
+    # spaces out the holes and food
     places = []
     while len(places) < 6:
-        point = (random.randint(80, WIDTH - 80),
-                 random.randint(80, HEIGHT - 80))
-        if all(math.dist(point, p) > 230 for p in places):
+        point = (random.randint(80, WIDTH - 80), random.randint(80, HEIGHT - 80))
+        if all(math.dist(point, other) > 230 for other in places):
             places.append(point)
 
     holes = places[:3]
-    food = [{"x": x, "y": y, "amount": FOOD_PER_PILE}
-            for x, y in places[3:]]
-    trails = {}  # (grid x, grid y): [strength, direction, food index]
+    food = [{"x": x, "y": y, "amount": FOOD_PER_PILE} for x, y in places[3:]]
+    trails = {}
     ants = []
     delivered = 0
-    seconds = last_spawn = last_save = 0
-    paused = finished = False
-    run += 1
-    save_data()
+    elapsed = 0.0
+    last_spawn = 0.0
+    last_sample = 0.0
+    paused = False
+    finished = False
+    run_number += 1
+    save_sample()
 
 
+# this class controls each ant
 class Ant:
     def __init__(self, x, y):
-        self.x = self.home_x = x
-        self.y = self.home_y = y
+        self.x, self.y = x, y
+        self.home_x, self.home_y = x, y
         self.angle = random.uniform(0, 2 * math.pi)
         self.carrying = False
         self.food_index = None
         self.home = False
 
-    def move(self, no_food):
+    # turns ants away from other ants nearby
+    def avoid_ants(self):
+        nearest = AVOID_DISTANCE
+        turn = 0
+        for other in ants:
+            if other is self or other.home:
+                continue
+            dx, dy = other.x - self.x, other.y - self.y
+            distance = math.hypot(dx, dy)
+            ahead = dx * math.cos(self.angle) + dy * math.sin(self.angle)
+            if 0 < distance < nearest and ahead > 0:
+                nearest = distance
+                side = math.cos(self.angle) * dy - math.sin(self.angle) * dx
+                turn = -0.85 if side >= 0 else 0.85
+        self.angle += turn
+
+    # handles food finding, pheromones and movement
+    def move(self, food_gone):
         if self.home:
             return 0
 
-        if self.carrying or no_food:
+        if self.carrying or food_gone:
             self.angle = math.atan2(self.home_y - self.y, self.home_x - self.x)
         else:
-            # Look for food within sight
-            nearest = None
-            distance = FOOD_SIGHT
-            for item in food:
-                d = math.hypot(item["x"] - self.x, item["y"] - self.y)
-                if item["amount"] > 0 and d < distance:
-                    nearest, distance = item, d
+            nearest_food = None
+            nearest_distance = FOOD_SIGHT
+            for i, item in enumerate(food):
+                distance = math.hypot(item["x"] - self.x, item["y"] - self.y)
+                if item["amount"] > 0 and distance < nearest_distance:
+                    nearest_food, nearest_distance = i, distance
 
-            if nearest:
-                self.angle = math.atan2(nearest["y"] - self.y,
-                                        nearest["x"] - self.x)
+            if nearest_food is not None:
+                item = food[nearest_food]
+                self.angle = math.atan2(item["y"] - self.y, item["x"] - self.x)
             else:
-                # Check invisible trails ahead, left and right
-                strongest = 0
-                if use_trails:
+                # checks if theres a trail to follow
+                best_strength = 0
+                if use_pheromones:
                     for turn in (-0.7, 0, 0.7):
                         direction = self.angle + turn
                         x = self.x + math.cos(direction) * 30
                         y = self.y + math.sin(direction) * 30
                         square = (int(x // TRAIL_SIZE), int(y // TRAIL_SIZE))
-                        strength, heading, index = trails.get(square, (0, 0, 0))
-                        if food[index]["amount"] > 0 and strength > strongest:
-                            strongest = strength
-                            best_heading = heading
-                if strongest > 0.1:
-                    self.angle = best_heading
+                        strength, trail_direction, food_index = trails.get(square, (0, 0, 0))
+                        if food[food_index]["amount"] > 0 and strength > best_strength:
+                            best_strength = strength
+                            best_direction = trail_direction
+
+                if best_strength > 0.1:
+                    self.angle = best_direction
                 elif random.random() < 0.04:
                     self.angle += random.uniform(-0.6, 0.6)
 
-        # Turn away from the nearest ant in front
-        if not no_food:
-            nearest_distance = 22
-            turn = 0
-            for other in ants:
-                if other is self or other.home:
-                    continue
-                dx, dy = other.x - self.x, other.y - self.y
-                d = math.hypot(dx, dy)
-                ahead = dx * math.cos(self.angle) + dy * math.sin(self.angle)
-                if 0 < d < nearest_distance and ahead > 0:
-                    nearest_distance = d
-                    side = math.cos(self.angle) * dy - math.sin(self.angle) * dx
-                    turn = -0.85 if side >= 0 else 0.85
-            self.angle += turn
-
+        self.avoid_ants() if not food_gone else None
         self.x += math.cos(self.angle) * ant_speed
         self.y += math.sin(self.angle) * ant_speed
 
-        # Bounce off map edges
+        # keeps ants inside the map
         if self.x < ANT_RADIUS or self.x > WIDTH - ANT_RADIUS:
             self.angle = math.pi - self.angle
             self.x = max(ANT_RADIUS, min(self.x, WIDTH - ANT_RADIUS))
@@ -150,39 +158,37 @@ class Ant:
         distance_home = math.hypot(self.x - self.home_x, self.y - self.home_y)
 
         if self.carrying:
-            # Coat the trail while the food pile still has food
-            target = food[self.food_index]
-            if use_trails and target["amount"] > 0:
+            # returning ants add to the trail
+            if use_pheromones and food[self.food_index]["amount"] > 0:
                 square = (int(self.x // TRAIL_SIZE), int(self.y // TRAIL_SIZE))
-                direction = math.atan2(target["y"] - self.y,
-                                        target["x"] - self.x)
-                strength = trails.get(square, [0, 0, 0])[0]
-                trails[square] = [min(4, strength + 0.1),
-                                  direction, self.food_index]
+                target = food[self.food_index]
+                direction = math.atan2(target["y"] - self.y, target["x"] - self.x)
+                if square not in trails:
+                    trails[square] = [0, direction, self.food_index]
+                trails[square] = [min(4, trails[square][0] + 0.1), direction, self.food_index]
 
             if distance_home < HOLE_RADIUS:
                 self.carrying = False
-                if no_food:
+                if food_gone:
                     self.home = True
                 else:
                     self.angle += math.pi
                 return 1
 
-        elif no_food:
+        elif food_gone:
             if distance_home < HOLE_RADIUS:
                 self.home = True
 
         else:
-            # Pick up one unit of food
+            # ant picks up one food unit
             for i, item in enumerate(food):
-                d = math.hypot(item["x"] - self.x, item["y"] - self.y)
-                if item["amount"] > 0 and d < FOOD_RADIUS + ANT_RADIUS + 2:
+                distance = math.hypot(item["x"] - self.x, item["y"] - self.y)
+                if item["amount"] > 0 and distance < FOOD_RADIUS + ANT_RADIUS + 2:
                     item["amount"] -= 1
-                    self.food_index = i
                     self.carrying = True
+                    self.food_index = i
                     self.angle += math.pi
                     break
-
         return 0
 
     def draw(self):
@@ -197,74 +203,88 @@ class Ant:
             pygame.draw.circle(screen, (50, 180, 65), head, 3)
 
 
+# stops ants from overlapping each other
 def separate_ants(a, b):
     if a.home or b.home:
         return
     dx, dy = b.x - a.x, b.y - a.y
-    d = math.hypot(dx, dy)
-    if d == 0:
-        dx, dy, d = 1, 0, 1
-    if d < 2 * ANT_RADIUS:
-        overlap = (2 * ANT_RADIUS - d) / (2 * d)
+    distance = math.hypot(dx, dy)
+    if distance == 0:
+        dx, dy, distance = 1, 0, 1
+    if distance < ANT_RADIUS * 2:
+        overlap = (ANT_RADIUS * 2 - distance) / (2 * distance)
         a.x -= dx * overlap
         a.y -= dy * overlap
         b.x += dx * overlap
         b.y += dy * overlap
 
 
-def draw_screen():
-    screen.fill("white")
-    for x in range(0, WIDTH, 50):
+# draws the grid, holes, food and ants
+def draw_world():
+    screen.fill((255, 255, 255))
+    for x in range(0, WIDTH, GRID_SIZE):
         pygame.draw.line(screen, (225, 225, 225), (x, 0), (x, HEIGHT))
-    for y in range(0, HEIGHT, 50):
+    for y in range(0, HEIGHT, GRID_SIZE):
         pygame.draw.line(screen, (225, 225, 225), (0, y), (WIDTH, y))
     for x, y in holes:
         pygame.draw.circle(screen, (165, 110, 65), (x, y), HOLE_RADIUS)
         pygame.draw.circle(screen, (65, 35, 20), (x, y), 10)
     for item in food:
-        if item["amount"]:
+        if item["amount"] > 0:
             pygame.draw.circle(screen, (50, 180, 65),
                                (item["x"], item["y"]), FOOD_RADIUS)
     for ant in ants:
         ant.draw()
 
-    # Control panel
-    pygame.draw.rect(screen, (32, 40, 52), (WIDTH, 0, PANEL, HEIGHT))
-    x = WIDTH + 20
-    info = ["ANT COLONY", f"Ants: {sum(not a.home for a in ants)} / {ant_limit}",
-            f"Delivered: {delivered}", f"Food left: {food_left()}",
-            f"Time: {seconds:.0f} s", f"Run: {run}",
-            f"Status: {'Complete' if finished else 'Paused' if paused else 'Running'}"]
-    for i, line in enumerate(info):
-        text_font = title_font if i == 0 else font
-        screen.blit(text_font.render(line, True, "white"), (x, 25 + i * 35))
-
-    screen.blit(font.render(f"Ant limit: {ant_limit}", True, "white"), (x, 300))
-    screen.blit(font.render(f"Speed: {ant_speed:.1f}", True, "white"), (x, 390))
-    labels = ["- 10", "+ 10", "- 0.2", "+ 0.2",
-              f"Pheromones: {'ON' if use_trails else 'OFF'}",
-              "Resume" if paused else "Pause", "Reset (same map)", "New random map"]
-    for button, label in zip(buttons.values(), labels):
-        pygame.draw.rect(screen, (69, 88, 109), button, border_radius=6)
-        text = font.render(label, True, "white")
-        screen.blit(text, text.get_rect(center=button.center))
-
-    for i, line in enumerate(["CSV records every 5 seconds",
-                              "Reset/toggle starts a new run", "File: ant_data.csv"]):
-        screen.blit(small_font.render(line, True, (200, 210, 220)),
-                    (x, HEIGHT - 70 + i * 22))
-
     if finished:
         box = pygame.Rect(WIDTH // 2 - 240, HEIGHT // 2 - 55, 480, 110)
         pygame.draw.rect(screen, (32, 40, 52), box, border_radius=12)
-        title = title_font.render("RUN COMPLETE", True, "white")
-        result = font.render(f"All ants home | {delivered} food delivered", True, "white")
-        screen.blit(title, title.get_rect(center=(box.centerx, box.centery - 18)))
-        screen.blit(result, result.get_rect(center=(box.centerx, box.centery + 20)))
+        headline = title_font.render("RUN COMPLETE", True, (255, 255, 255))
+        detail = font.render(f"All ants home  |  {delivered} food delivered", True, (245, 245, 245))
+        screen.blit(headline, headline.get_rect(center=(box.centerx, box.centery - 18)))
+        screen.blit(detail, detail.get_rect(center=(box.centerx, box.centery + 20)))
 
 
+# draws all the hud buttons and numbers
+def draw_panel():
+    pygame.draw.rect(screen, (32, 40, 52), (WIDTH, 0, PANEL_WIDTH, HEIGHT))
+    x = WIDTH + 20
+    lines = ["ANT COLONY", f"Ants: {len(ants)} / {ant_limit}",
+             f"Delivered: {delivered}",
+             f"Food left: {sum(item['amount'] for item in food)}",
+             f"Time: {elapsed:.0f} s", f"Run: {run_number}",
+             f"Status: {'Complete' if finished else 'Paused' if paused else 'Running'}"]
+    for i, line in enumerate(lines):
+        size = title_font if i == 0 else font
+        screen.blit(size.render(line, True, (245, 245, 245)),
+                    (x, 25 + i * 35))
+
+    screen.blit(font.render(f"Ant limit: {ant_limit}", True, (245, 245, 245)), (x, 300))
+    screen.blit(font.render(f"Speed: {ant_speed:.1f}", True, (245, 245, 245)), (x, 390))
+
+    labels = {
+        "ants_minus": "- 10", "ants_plus": "+ 10",
+        "speed_minus": "- 0.2", "speed_plus": "+ 0.2",
+        "pheromones": f"Pheromones: {'ON' if use_pheromones else 'OFF'}",
+        "pause": "Resume" if paused else "Pause",
+        "reset": "Reset (same map)", "new_map": "New random map"
+    }
+    for name, rect in buttons.items():
+        pygame.draw.rect(screen, (69, 88, 109), rect, border_radius=6)
+        label = font.render(labels[name], True, (255, 255, 255))
+        screen.blit(label, label.get_rect(center=rect.center))
+
+    screen.blit(small_font.render("CSV records every 5 seconds", True, (200, 210, 220)),
+                (x, HEIGHT - 70))
+    screen.blit(small_font.render("Reset/toggle starts a new run", True, (200, 210, 220)),
+                (x, HEIGHT - 48))
+    screen.blit(small_font.render("File: ant_data.csv", True, (200, 210, 220)),
+                (x, HEIGHT - 26))
+
+
+# sets up pygame and the hud controls
 pygame.init()
-screen = pygame.display.set_mode((WIDTH + PANEL, HEIGHT))
+screen = pygame.display.set_mode((WIDTH + PANEL_WIDTH, HEIGHT))
 pygame.display.set_caption("Ant Colony Simulation")
 clock = pygame.time.Clock()
 font = pygame.font.Font(None, 26)
@@ -276,22 +296,24 @@ buttons = {
     "ants_plus": pygame.Rect(WIDTH + 129, 330, 91, 32),
     "speed_minus": pygame.Rect(WIDTH + 20, 420, 91, 32),
     "speed_plus": pygame.Rect(WIDTH + 129, 420, 91, 32),
-    "trails": pygame.Rect(WIDTH + 20, 490, 200, 38),
+    "pheromones": pygame.Rect(WIDTH + 20, 490, 200, 38),
     "pause": pygame.Rect(WIDTH + 20, 545, 200, 38),
     "reset": pygame.Rect(WIDTH + 20, 600, 200, 38),
-    "new_map": pygame.Rect(WIDTH + 20, 655, 200, 38),
+    "new_map": pygame.Rect(WIDTH + 20, 655, 200, 38)
 }
 
 reset()
 running = True
+
+# main loop keeps everything running
 while running:
     dt = min(clock.tick(60) / 1000, 0.1)
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
             running = False
-        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            for name, button in buttons.items():
-                if not button.collidepoint(event.pos):
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for name, rect in buttons.items():
+                if not rect.collidepoint(event.pos):
                     continue
                 if name == "ants_minus":
                     ant_limit = max(10, ant_limit - 10)
@@ -300,10 +322,9 @@ while running:
                 elif name == "speed_minus":
                     ant_speed = round(max(0.4, ant_speed - 0.2), 1)
                 elif name == "speed_plus":
-                    ant_speed = round(min(3, ant_speed + 0.2), 1)
-                elif name == "trails":
-                    use_trails = not use_trails
-                    reset()
+                    ant_speed = round(min(3.0, ant_speed + 0.2), 1)
+                elif name == "pheromones":
+                    reset(pheromones=not use_pheromones)
                 elif name == "pause" and not finished:
                     paused = not paused
                 elif name == "reset":
@@ -312,44 +333,48 @@ while running:
                     reset(new_map=True)
                 break
 
-    if running and not paused and not finished:
-        seconds += dt
-        no_food = food_left() == 0
+    if not paused and not finished and running:
+        elapsed += dt
+        food_gone = all(item["amount"] == 0 for item in food)
 
-        if not no_food and seconds - last_spawn >= SPAWN_TIME:
+        # ants spawn gradually from the holes
+        if not food_gone and elapsed - last_spawn >= SPAWN_INTERVAL:
             if len(ants) < ant_limit:
                 x, y = random.choice(holes)
-                if all(math.hypot(a.x - x, a.y - y) > 14 for a in ants):
+                if all(math.hypot(a.x - x, a.y - y) > ANT_RADIUS * 3 + 2
+                       for a in ants if not a.home):
                     ants.append(Ant(x, y))
-            last_spawn = seconds
+            last_spawn = elapsed
 
         for ant in ants:
-            delivered += ant.move(no_food)
+            delivered += ant.move(food_gone)
 
-        if not no_food:
+        if not food_gone:
             for i in range(len(ants)):
                 for j in range(i + 1, len(ants)):
                     separate_ants(ants[i], ants[j])
 
-        # Old trails fade; used trails are refreshed by returning ants
+        # pheromone trails slowly fade away
         for square in list(trails):
-            trail = trails[square]
-            trail[0] *= TRAIL_FADE
-            if food[trail[2]]["amount"] == 0:
-                trail[0] *= 0.99
-            if trail[0] < 0.03:
+            trails[square][0] *= TRAIL_FADE
+            if food[trails[square][2]]["amount"] == 0:
+                trails[square][0] *= 0.99
+            if trails[square][0] < 0.03:
                 del trails[square]
 
-        if seconds - last_save >= 5:
-            save_data()
-            last_save = seconds
+        # saves results every five seconds
+        if elapsed - last_sample >= 5:
+            save_sample()
+            last_sample = elapsed
 
-        if food_left() == 0 and all(a.home for a in ants):
+        # finishes once the food is gone and ants are home
+        if all(item["amount"] == 0 for item in food) and all(a.home for a in ants):
             finished = True
-            save_data()
+            save_sample()
 
-    draw_screen()
+    draw_world()
+    draw_panel()
     pygame.display.flip()
 
-save_data()
+save_sample()
 pygame.quit()

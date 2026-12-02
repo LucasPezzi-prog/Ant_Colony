@@ -1,4 +1,3 @@
-"""Create ant-colony experiment plots from ant_data.csv."""
 
 import csv
 from collections import defaultdict
@@ -9,14 +8,13 @@ import numpy as np
 
 FOLDER = Path(__file__).parent
 
-# Read the CSV and group measurements from the same run.
+# reads the csv and puts data from each run together
 runs = defaultdict(list)
 with (FOLDER / "data" / "ant_data.csv").open(newline="") as file:
     for row in csv.DictReader(file):
         runs[row["run"]].append(row)
 
-# Keep completed experiments only. Use each run's FIRST pheromone
-# setting because the reset button may relabel the final saved row.
+# checks which runs actually finished
 completed = defaultdict(dict)
 seed_order = []
 for rows in runs.values():
@@ -28,7 +26,8 @@ for rows in runs.values():
     if int(final["delivered"]) != 600 or int(final["food_remaining"]) != 0:
         continue
 
-    mode = rows[0]["pheromones"]  # "True" or "False"
+    # use the starting setting since resets can relabel the last row
+    mode = rows[0]["pheromones"]
     speeds = {float(row["speed"]) for row in rows}
     completed[seed][mode] = {
         "time": float(final["seconds"]),
@@ -36,7 +35,7 @@ for rows in runs.values():
         "speeds": speeds,
     }
 
-# Save a straightforward summary, including the excluded first map.
+# compares runs with the same map and speed
 summary = []
 valid = []
 for i, seed in enumerate(seed_order, 1):
@@ -47,6 +46,7 @@ for i, seed in enumerate(seed_order, 1):
                   and len(on["speeds"]) == 1
                   and len(off["speeds"]) == 1
                   and on["speeds"] == off["speeds"])
+
     summary.append({
         "map": f"Map {i}", "map_seed": seed,
         "on_completion_seconds": on["time"] if on else "",
@@ -57,6 +57,7 @@ for i, seed in enumerate(seed_order, 1):
     if comparable:
         valid.append((f"Map {i}", on, off))
 
+# saves the comparison into another csv
 with (FOLDER / "data" / "results_summary.csv").open("w", newline="") as file:
     writer = csv.DictWriter(file, fieldnames=summary[0].keys())
     writer.writeheader()
@@ -65,14 +66,16 @@ with (FOLDER / "data" / "results_summary.csv").open("w", newline="") as file:
 if not valid:
     raise SystemExit("No completed, comparable ON/OFF map pairs were found.")
 
-# Figure 1: How long did each map take to finish collecting all 600 units?
+# first graph compares the time to finish each map
 labels = [label for label, on, off in valid]
 x = np.arange(len(labels))
 plt.figure(figsize=(8, 4.8))
+
 bars_on = plt.bar(x - 0.18, [on["time"] for _, on, off in valid],
                   width=0.36, label="Pheromones ON")
 bars_off = plt.bar(x + 0.18, [off["time"] for _, on, off in valid],
                    width=0.36, label="Pheromones OFF")
+
 plt.bar_label(bars_on, fmt="%.1f s", padding=3, fontsize=10)
 plt.bar_label(bars_off, fmt="%.1f s", padding=3, fontsize=10)
 plt.xticks(x, labels)
@@ -82,11 +85,11 @@ plt.legend(frameon=False)
 plt.ylim(0, max(off["time"] for _, on, off in valid) * 1.20)
 plt.grid(axis="y", alpha=0.2)
 plt.gca().set_axisbelow(True)
-plt.savefig(FOLDER / "figures" / "figure1_completion_times.png", dpi=200, bbox_inches="tight")
+plt.savefig(FOLDER / "figures" / "figure1_completion_times.png",
+            dpi=200, bbox_inches="tight")
 plt.close()
 
-# Figure 2: Average cumulative delivered food as the simulations progressed.
-# np.interp estimates delivery totals at the same 5-second checkpoints.
+# gets food collected at the same times for each run
 def food_curve(rows, times):
     recorded = {}
     for row in rows:
@@ -96,12 +99,16 @@ def food_curve(rows, times):
     ys = [recorded[t] for t in xs]
     return np.interp(times, xs, ys)
 
+
+# second graph shows how food collection changes over time
 end_time = int(np.ceil(max(off["time"] for _, on, off in valid) / 5) * 5)
 times = np.arange(0, end_time + 1, 5)
+
 for mode, index in [("Pheromones ON", 1), ("Pheromones OFF", 2)]:
     curves = [food_curve(pair[index]["rows"], times) for pair in valid]
     avg = np.mean(curves, axis=0)
     plt.plot(times, avg, linewidth=2.5, label=mode)
+
 plt.xlabel("Simulation time (seconds)")
 plt.ylabel("Average food units delivered")
 plt.title("Average cumulative food delivery across comparable maps")
@@ -109,11 +116,14 @@ plt.ylim(0, 630)
 plt.xlim(0, end_time)
 plt.legend(frameon=False)
 plt.grid(alpha=0.22)
-plt.savefig(FOLDER / "figures" / "figure2_food_over_time.png", dpi=200, bbox_inches="tight")
+plt.savefig(FOLDER / "figures" / "figure2_food_over_time.png",
+            dpi=200, bbox_inches="tight")
 plt.close()
 
+# calculates and prints the final results
 on_average = np.mean([on["time"] for _, on, off in valid])
 off_average = np.mean([off["time"] for _, on, off in valid])
+
 print(f"Comparable paired maps: {len(valid)}")
 print(f"Average completion time ON: {on_average:.2f} seconds")
 print(f"Average completion time OFF: {off_average:.2f} seconds")
